@@ -1180,6 +1180,40 @@ class TestApplyCap(unittest.TestCase):
         metrics.apply_failures_total.inc.assert_called_once()
         self.assertNotIn(0, power_agent._managed_gpu_indices)
 
+    def test_apply_cap_records_transaction_verified_uuid_not_reconnect_reread(self):
+        """PR9790 review F1: bookkeeping persists the identity verified INSIDE
+        the write transaction, not a fresh reconnect-capable re-read.
+
+        A hostengine restart in the window between the successful `Set` and
+        `_record_managed_state` can re-enumerate `get_uuid(gpu_idx)` onto a
+        DIFFERENT physical GPU. Trusting that re-read would persist the wrong
+        UUID and leak the cap we just applied. The recorded UUID must be the
+        one `_write_set` confirmed at Set time (GPU-A), so `_record_managed_state`
+        must NOT call `get_uuid` again on the guarded path.
+        """
+        metrics = MagicMock()
+        actuator, modules, handle, _ = _make_initialized_actuator(metrics=metrics)
+        # Constraints + the in-transaction identity recheck (`_read_uuid_raw`,
+        # via GetGpuAttributes) both resolve to GPU-A, so the guarded Set
+        # succeeds against GPU-A.
+        self._seed_constraints_and_uuid(modules, handle, uuid="GPU-A")
+
+        # get_uuid yields GPU-A at apply entry (→ expected_uuid) then GPU-B on
+        # any later call (the simulated post-Set re-enumeration). The fix must
+        # NOT consume that second value for bookkeeping.
+        with patch.object(actuator, "get_uuid", side_effect=["GPU-A", "GPU-B"]):
+            with patch.dict("sys.modules", {**modules, "pynvml": MagicMock()}), patch(
+                "power_agent._persist_managed_gpus"
+            ):
+                result = actuator.apply_cap(0, 300)
+
+        self.assertEqual(result, 300)
+        modules["pydcgm"].DcgmGroup.return_value.config.Set.assert_called_once()
+        # Bookkeeping recorded the transaction-verified GPU-A, not the
+        # re-enumerated GPU-B a post-Set get_uuid re-read would have returned.
+        self.assertEqual(actuator.managed_uuids(), {"GPU-A"})
+        self.assertEqual(actuator._managed_uuid_by_idx[0], "GPU-A")
+
     def test_apply_cap_clamps_above_max(self):
         metrics = MagicMock()
         actuator, modules, handle, _ = _make_initialized_actuator(metrics=metrics)
@@ -1626,6 +1660,71 @@ class TestRestoreDefault(unittest.TestCase):
         self.assertNotIn(0, power_agent._managed_gpu_indices)
         metrics.applied_limit_watts.labels.assert_not_called()
 
+    def test_restore_default_returns_false_on_midwrite_reenumeration(self):
+        """PR9790 review F2: a reconnect BETWEEN index resolution and the Set
+        re-enumerates the resolved index onto a different physical GPU.
+
+        `_resolve_managed_idx` only proves identity at resolution time, so the
+        write itself must re-verify. On a proven mid-write mismatch
+        `restore_default` must NOT write the default to the wrong GPU and must
+        return False — a True return makes `_handle_sigterm` prune the still-
+        live cap, leaking it.
+        """
+        actuator, modules, handle, _ = _make_initialized_actuator(metrics=MagicMock())
+        discovery = handle.GetSystem.return_value.discovery
+        actuator._managed_uuid_by_idx[0] = "GPU-A"
+        actuator._discovered_gpu_ids = [10]
+        discovery.GetGpuAttributes.side_effect = lambda gid: _make_gpu_attrs(
+            "GPU-A", default_w=410
+        )
+
+        # Resolution sees idx 0 still hosting GPU-A; the in-transaction recheck
+        # then sees GPU-B (re-enumerated mid-write) → proven mismatch.
+        with patch.object(actuator, "get_uuid", return_value="GPU-A"), patch.object(
+            actuator, "_read_uuid_raw", return_value="GPU-B"
+        ):
+            with patch.dict("sys.modules", {**modules, "pynvml": MagicMock()}), patch(
+                "power_agent._persist_managed_gpus"
+            ):
+                with self.assertLogs("power_agent.actuator", level="WARNING") as cm:
+                    result = actuator.restore_default(0)
+
+        self.assertFalse(result)
+        modules["pydcgm"].DcgmGroup.return_value.config.Set.assert_not_called()
+        self.assertIn("re-enumerated onto a different GPU", "\n".join(cm.output))
+
+    def test_restore_default_best_effort_writes_when_recheck_identity_unreadable(self):
+        """PR9790 review F2 (asymmetry vs apply): a restore writes the HARMLESS
+        factory default, so an in-transaction recheck that cannot READ the UUID
+        (as opposed to a proven mismatch) must NOT abort — it best-efforts the
+        write and lets `_with_reconnect` retry. Contrast with
+        `test_apply_cap_skips_write_when_recheck_identity_unverifiable`, where
+        an apply refuses because it writes a workload-derived cap.
+        """
+        actuator, modules, handle, _ = _make_initialized_actuator(metrics=MagicMock())
+        discovery = handle.GetSystem.return_value.discovery
+        actuator._managed_uuid_by_idx[0] = "GPU-A"
+        actuator._discovered_gpu_ids = [10]
+        discovery.GetGpuAttributes.side_effect = lambda gid: _make_gpu_attrs(
+            "GPU-A", default_w=410
+        )
+
+        with patch.object(actuator, "get_uuid", return_value="GPU-A"), patch.object(
+            actuator,
+            "_read_uuid_raw",
+            side_effect=RuntimeError("identity unreadable at recheck"),
+        ):
+            with patch.dict("sys.modules", {**modules, "pynvml": MagicMock()}), patch(
+                "power_agent._persist_managed_gpus"
+            ):
+                with self.assertLogs("power_agent.actuator", level="WARNING") as cm:
+                    result = actuator.restore_default(0)
+
+        self.assertTrue(result)
+        cfg = modules["pydcgm"].DcgmGroup.return_value.config.Set.call_args.args[0]
+        self.assertEqual(cfg.mPowerLimit.val, 410)
+        self.assertIn("proceeding best-effort", "\n".join(cm.output))
+
 
 # ---------------------------------------------------------------------------
 # Write surface — restore_default_by_uuid (SIGTERM UUID sweep, PR9790 review)
@@ -1714,6 +1813,35 @@ class TestRestoreDefaultByUuid(unittest.TestCase):
 
         self.assertFalse(result)
         modules["pydcgm"].DcgmGroup.return_value.config.Set.assert_not_called()
+
+    def test_returns_false_on_midwrite_reenumeration(self):
+        """PR9790 review F2: a reconnect BETWEEN `_resolve_idx_for_uuid` (plus
+        the current/default reads) and the Set re-enumerates the resolved index
+        onto a different GPU. The sweep must return False (NOT True) so
+        `_handle_sigterm` keeps the UUID — a True return would prune a still-
+        live cap — and must not write the default to the wrong GPU.
+        """
+        actuator, modules, handle, _ = _make_initialized_actuator(metrics=MagicMock())
+        discovery = handle.GetSystem.return_value.discovery
+        actuator._discovered_gpu_ids = [10]
+        discovery.GetGpuAttributes.side_effect = lambda gid: _make_gpu_attrs(
+            "GPU-A", default_w=410, current_w=300
+        )
+
+        # Resolution + the current/default reads see GPU-A at idx 0; the
+        # in-transaction recheck then sees GPU-B (re-enumerated mid-write).
+        with patch.object(actuator, "get_uuid", return_value="GPU-A"), patch.object(
+            actuator, "_read_uuid_raw", return_value="GPU-B"
+        ):
+            with patch.dict("sys.modules", {**modules, "pynvml": MagicMock()}), patch(
+                "power_agent._persist_managed_gpus"
+            ):
+                with self.assertLogs("power_agent.actuator", level="WARNING") as cm:
+                    result = actuator.restore_default_by_uuid("GPU-A")
+
+        self.assertFalse(result)
+        modules["pydcgm"].DcgmGroup.return_value.config.Set.assert_not_called()
+        self.assertIn("re-enumerated off UUID", "\n".join(cm.output))
 
 
 # ---------------------------------------------------------------------------

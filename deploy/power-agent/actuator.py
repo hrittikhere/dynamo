@@ -1029,18 +1029,39 @@ class DcgmActuator:
             return effective_w
 
     def _apply_cap_inner(
-        self, gpu_idx: int, effective_w: int, expected_uuid: Optional[str] = None
+        self,
+        gpu_idx: int,
+        effective_w: int,
+        expected_uuid: Optional[str] = None,
+        harmless_default: bool = False,
     ) -> int:
         """Inner cap-write path that propagates Set failures as exceptions.
 
         Precondition: `effective_w` is already clamped to SKU range.
 
-        `expected_uuid` (set only by `apply_cap`, never by the restore
-        paths which do their own index relocation) is the GPU identity
-        captured before the write. It is re-checked inside `_write_set`
-        AFTER any `_with_reconnect` re-init, so a re-enumeration that moved
-        `gpu_idx` onto a different GPU raises `_GpuIdentityMismatch` instead
-        of writing this GPU's cap onto the wrong one.
+        `expected_uuid` is the GPU identity the write must land on. It is
+        re-checked inside `_write_set` AFTER any `_with_reconnect` re-init,
+        so a re-enumeration that moved `gpu_idx` onto a different GPU raises
+        `_GpuIdentityMismatch` instead of writing this GPU's cap onto the
+        wrong one. `apply_cap` passes the identity captured at entry; the
+        restore paths pass the UUID they resolved so a reconnect *between*
+        index resolution and the write can no longer silently relocate the
+        write onto — and falsely report success for — a different GPU
+        (PR9790 review F2).
+
+        `harmless_default` distinguishes the two callers for the
+        *unverifiable* (identity-unreadable) case, since the write itself
+        differs. `apply_cap` writes a workload-derived cap, so an
+        unreadable recheck must refuse (a wrong-GPU clobber is unsafe).
+        The restore paths write the factory default, which is harmless, so
+        an unreadable recheck best-efforts the write (mirroring
+        `_resolve_managed_idx`). A *proven* mismatch aborts either way.
+
+        `expected_uuid` verified inside `_write_set` is the identity the
+        cap actually landed on, so it is threaded straight into
+        `_record_managed_state` rather than re-read afterwards through a
+        second reconnect-capable lookup that a hostengine restart could
+        re-enumerate out from under us (PR9790 review F1).
         Bookkeeping (`_managed_gpu_indices`, UUID persistence,
         `applied_limit_watts`) runs immediately after a successful
         Set — even if the optional Enforce that follows fails. The
@@ -1080,26 +1101,48 @@ class DcgmActuator:
                     # DCGMError handler). Identity not proven wrong.
                     raise
                 except Exception as e:
-                    # We captured an identity at apply entry but now cannot
-                    # confirm `gpu_idx` still hosts it. Unlike the RESTORE
-                    # path (which writes the harmless factory default and so
-                    # best-efforts an unprovable mismatch), an apply writes a
-                    # workload-derived cap, so a write here risks clobbering a
-                    # re-enumerated GPU we cannot rule out. Refuse the write
-                    # and let the next reconcile cycle re-attribute and retry
-                    # (PR9790 review follow-up). Surfaced as an apply failure
-                    # by apply_cap's `_GpuIdentityMismatch` handler.
-                    raise _GpuIdentityMismatch(
-                        f"could not verify GPU index {gpu_idx} identity before "
-                        f"cap write (expected UUID {expected_uuid}); refusing "
-                        f"to write rather than risk a wrong-GPU clobber: {e}"
-                    ) from e
-                if current_uuid != expected_uuid:
-                    raise _GpuIdentityMismatch(
-                        f"GPU index {gpu_idx} now hosts UUID {current_uuid} "
-                        f"but the cap was computed for UUID {expected_uuid} "
-                        "(DCGM re-enumeration during the cap write)"
+                    # Identity unreadable: we captured/resolved an identity
+                    # for `gpu_idx` but now cannot confirm it still hosts it.
+                    if not harmless_default:
+                        # APPLY writes a workload-derived cap, so a write here
+                        # risks clobbering a re-enumerated GPU we cannot rule
+                        # out. Refuse and let the next reconcile cycle
+                        # re-attribute and retry (PR9790 review). Surfaced as
+                        # an apply failure by apply_cap's `_GpuIdentityMismatch`
+                        # handler.
+                        raise _GpuIdentityMismatch(
+                            f"could not verify GPU index {gpu_idx} identity "
+                            f"before cap write (expected UUID {expected_uuid}); "
+                            "refusing to write rather than risk a wrong-GPU "
+                            f"clobber: {e}"
+                        ) from e
+                    # RESTORE writes the harmless factory default. An
+                    # unverifiable identity is NOT a proven mismatch (DCGM may
+                    # be briefly down), so best-effort proceed and let
+                    # `_with_reconnect`'s retry protect the Set — mirrors
+                    # `_resolve_managed_idx`'s unreadable stance. Only a PROVEN
+                    # mismatch (below) aborts the restore.
+                    logger.warning(
+                        "Could not verify GPU index %d identity before default "
+                        "restore (expected UUID %s); proceeding best-effort: %s",
+                        gpu_idx,
+                        expected_uuid,
+                        e,
                     )
+                else:
+                    if current_uuid != expected_uuid:
+                        # PROVEN mismatch: a reconnect re-enumerated `gpu_idx`
+                        # onto a different GPU between identity capture/
+                        # resolution and this write. Abort for BOTH callers —
+                        # apply must not clobber, and restore must not write
+                        # the default to (and then falsely report success for)
+                        # the wrong GPU, which would make its caller prune the
+                        # still-capped UUID (PR9790 review F1/F2).
+                        raise _GpuIdentityMismatch(
+                            f"GPU index {gpu_idx} now hosts UUID {current_uuid} "
+                            f"but the cap was computed for UUID {expected_uuid} "
+                            "(DCGM re-enumeration during the cap write)"
+                        )
 
             grp = self._groups.get(gpu_idx)
             if grp is None:
@@ -1152,8 +1195,12 @@ class DcgmActuator:
 
         # Set succeeded → cap is LIVE on the GPU. Record managed state
         # before attempting Enforce so that if Enforce fails we still
-        # know we're tracking this GPU.
-        self._record_managed_state(gpu_idx, result)
+        # know we're tracking this GPU. Pass the identity `_write_set`
+        # verified (== `expected_uuid` when one was supplied) so bookkeeping
+        # records the GPU the cap actually landed on, rather than re-reading
+        # through a second reconnect-capable lookup that a hostengine restart
+        # in this window could re-enumerate onto a different GPU (F1).
+        self._record_managed_state(gpu_idx, result, verified_uuid=expected_uuid)
 
         # Optional: register the cap as DCGM's "target configuration"
         # so the hostengine auto-reapplies after GPU reset/reinit. A
@@ -1191,15 +1238,28 @@ class DcgmActuator:
 
         return result
 
-    def _record_managed_state(self, gpu_idx: int, watts: int) -> None:
+    def _record_managed_state(
+        self, gpu_idx: int, watts: int, verified_uuid: Optional[str] = None
+    ) -> None:
         """Record post-Set bookkeeping. Shared by Set-success path and
         the Set-OK-Enforce-failed path — both leave the cap LIVE on
-        the GPU, both need SIGTERM / orphan-recovery to find it."""
+        the GPU, both need SIGTERM / orphan-recovery to find it.
+
+        `verified_uuid`, when supplied, is the identity `_write_set`
+        confirmed `gpu_idx` hosted at write time (inside the same
+        `_with_reconnect` transaction as the Set). Using it avoids a fresh
+        `get_uuid` lookup here that a hostengine restart between the Set and
+        this call could re-enumerate onto a different GPU — which would
+        persist the wrong UUID and leak the cap we just applied (PR9790
+        review F1). Falls back to `get_uuid` only when no identity was
+        verified (entry-time-unreadable apply)."""
         import power_agent
 
         power_agent._managed_gpu_indices.add(gpu_idx)
         try:
-            uuid = self.get_uuid(gpu_idx)
+            uuid = (
+                verified_uuid if verified_uuid is not None else self.get_uuid(gpu_idx)
+            )
             self._managed_uuid_by_idx[gpu_idx] = uuid
             # Ownership record for the SIGTERM sweep (never overwritten on
             # re-enumeration, unlike `_managed_uuid_by_idx[gpu_idx]`).
@@ -1228,7 +1288,32 @@ class DcgmActuator:
         restore_idx = self._resolve_managed_idx(gpu_idx)
         if restore_idx is None:
             return False
-        self._apply_cap_inner(restore_idx, self.default_w(restore_idx))
+        # Guard the write with the UUID we intend to restore so a reconnect
+        # BETWEEN `_resolve_managed_idx` and the Set can't relocate the write
+        # onto a different GPU (`_resolve_managed_idx` only proves identity at
+        # resolution time). On a proven mid-write mismatch `_apply_cap_inner`
+        # raises `_GpuIdentityMismatch`; treat that like the "not conclusively
+        # located" case — return False so the SIGTERM/release caller keeps the
+        # UUID (never prunes a still-live cap) and cold-start orphan recovery
+        # retries (PR9790 review F2).
+        want_uuid = self._managed_uuid_by_idx.get(gpu_idx)
+        try:
+            self._apply_cap_inner(
+                restore_idx,
+                self.default_w(restore_idx),
+                expected_uuid=want_uuid,
+                harmless_default=True,
+            )
+        except _GpuIdentityMismatch as e:
+            logger.warning(
+                "Skipping default restore for managed GPU %d: the index "
+                "re-enumerated onto a different GPU during the write, so the "
+                "cap is left tracked for orphan recovery rather than pruned: "
+                "%s",
+                gpu_idx,
+                e,
+            )
+            return False
         return True
 
     def managed_uuids(self) -> set[str]:
@@ -1270,9 +1355,10 @@ class DcgmActuator:
             default (no live cap of ours to restore), or a clean scan
             proved the GPU is no longer present. Nothing to restore.
           * ``False`` - the UUID could not be located conclusively (a
-            relocation scan probe raised, e.g. a transient DCGM outage), so
-            the GPU may still carry our cap; cold-start orphan recovery
-            retries on the next boot.
+            relocation scan probe raised, e.g. a transient DCGM outage), or
+            the resolved index re-enumerated onto a different GPU during the
+            write (proven mid-write mismatch), so the GPU may still carry our
+            cap; cold-start orphan recovery retries on the next boot.
         """
         idx, scan_complete = self._resolve_idx_for_uuid(uuid)
         if idx is None:
@@ -1281,7 +1367,30 @@ class DcgmActuator:
             # keep the UUID for the next orphan-recovery attempt.
             return None if scan_complete else False
         if self.current_w(idx) < self.default_w(idx):
-            self._apply_cap_inner(idx, self.default_w(idx))
+            # Guard the write with `uuid` so a reconnect BETWEEN
+            # `_resolve_idx_for_uuid` (and the current/default reads) and the
+            # Set can't relocate the write onto — and falsely report success
+            # for — a different GPU. A proven mid-write mismatch raises
+            # `_GpuIdentityMismatch`; return False so the caller KEEPS `uuid`
+            # (a True return would prune it while its cap is still live) and
+            # orphan recovery retries on the next boot (PR9790 review F2).
+            try:
+                self._apply_cap_inner(
+                    idx,
+                    self.default_w(idx),
+                    expected_uuid=uuid,
+                    harmless_default=True,
+                )
+            except _GpuIdentityMismatch as e:
+                logger.warning(
+                    "SIGTERM UUID sweep: index %d re-enumerated off UUID %s "
+                    "between resolution and the write; skipping and keeping "
+                    "the UUID for cold-start orphan recovery: %s",
+                    idx,
+                    uuid,
+                    e,
+                )
+                return False
             logger.warning(
                 "SIGTERM UUID sweep restored a cap the index-keyed pass "
                 "missed: UUID %s now at index %d (DCGM re-enumeration "
