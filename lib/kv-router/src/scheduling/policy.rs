@@ -127,6 +127,9 @@ impl RouterSchedulingPolicy {
             RouterQueuePolicy::Fcfs => Self::Fcfs(FcfsPolicy),
             RouterQueuePolicy::Lcfs => Self::Lcfs(LcfsPolicy),
             RouterQueuePolicy::Wspt => Self::Wspt(WsptPolicy),
+            RouterQueuePolicy::SessionLas => {
+                panic!("session_las requires the stateful PolicyQueue")
+            }
         }
     }
 }

@@ -10,6 +10,9 @@ use serde::{Deserialize, Serialize};
 use super::config::RouterQueuePolicy;
 use super::policy_config::{PolicyClassConfig, PolicyProfile};
 
+mod session_las;
+use session_las::{ScoreBounds, SessionLas};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct QueueSnapshot {
     pub raw_isl_tokens: usize,
@@ -62,6 +65,23 @@ pub struct QueueRejection {
     pub limit: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PolicyQueueEnqueueError {
+    #[error(transparent)]
+    QueueRejected(#[from] QueueRejection),
+
+    #[error("router policy class {policy_class:?} requires a session ID")]
+    MissingSessionId { policy_class: String },
+
+    #[error(
+        "router policy class {policy_class:?} already has a pending request for session {session_id:?}"
+    )]
+    DuplicateSession {
+        policy_class: String,
+        session_id: String,
+    },
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct PolicyQueueStats {
     pub requests: usize,
@@ -79,6 +99,9 @@ pub struct PolicyQueueEntry<T> {
     class_index: usize,
     priority: QueuePriority,
     enqueue_seq: u64,
+    arrival_offset_secs: f64,
+    session_id: Option<String>,
+    session_service_tokens: usize,
     snapshot: QueueSnapshot,
     payload: T,
 }
@@ -136,8 +159,57 @@ struct PolicyClassQueue<T> {
     deficit: usize,
 }
 
+impl<T> PolicyClassQueue<T> {
+    fn refresh_session_las(&mut self, session_las: &SessionLas, now_offset_secs: f64) {
+        if self.config.queue_policy != RouterQueuePolicy::SessionLas {
+            return;
+        }
+        let Some(strict_priority) = self
+            .pending
+            .iter()
+            .map(|entry| entry.priority.strict_priority)
+            .max()
+        else {
+            return;
+        };
+
+        let mut bounds = ScoreBounds::default();
+        for entry in self
+            .pending
+            .iter()
+            .filter(|entry| entry.priority.strict_priority == strict_priority)
+        {
+            let session_id = entry
+                .session_id
+                .as_deref()
+                .expect("session_las entries require a session ID");
+            bounds.observe(
+                session_las.attained_service(session_id),
+                (now_offset_secs - entry.arrival_offset_secs).max(0.0),
+            );
+        }
+
+        let mut pending = std::mem::take(&mut self.pending).into_vec();
+        for entry in pending
+            .iter_mut()
+            .filter(|entry| entry.priority.strict_priority == strict_priority)
+        {
+            let session_id = entry
+                .session_id
+                .as_deref()
+                .expect("session_las entries require a session ID");
+            entry.priority.policy_score = OrderedFloat(bounds.score(
+                session_las.attained_service(session_id),
+                (now_offset_secs - entry.arrival_offset_secs).max(0.0),
+            ));
+        }
+        self.pending = BinaryHeap::from(pending);
+    }
+}
+
 pub struct PolicyQueue<T> {
     classes: Vec<PolicyClassQueue<T>>,
+    session_las: SessionLas,
     next_class: usize,
     next_enqueue_seq: u64,
     pending_count: usize,
@@ -159,6 +231,7 @@ impl<T> PolicyQueue<T> {
                     deficit: 0,
                 })
                 .collect(),
+            session_las: SessionLas::new(),
             next_class: 0,
             next_enqueue_seq: 0,
             pending_count: 0,
@@ -209,6 +282,13 @@ impl<T> PolicyQueue<T> {
                 class.deficit = 0;
             }
         }
+        self.session_las.rebuild_pending(
+            self.classes
+                .iter()
+                .filter(|class| class.config.queue_policy == RouterQueuePolicy::SessionLas)
+                .flat_map(|class| class.pending.iter())
+                .filter_map(|entry| entry.session_id.as_deref()),
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -223,18 +303,69 @@ impl<T> PolicyQueue<T> {
         priority_jump: f64,
         strict_priority: u32,
         payload: T,
-    ) -> Result<(), (QueueRejection, T)> {
-        let class = &mut self.classes[class_index];
-        if let Some(rejection) = queue_rejection(class, worker_count) {
-            return Err((rejection, payload));
+    ) -> Result<(), (PolicyQueueEnqueueError, T)> {
+        self.enqueue_with_session(
+            class_index,
+            worker_count,
+            snapshot,
+            arrival_offset_secs,
+            priority_jump,
+            strict_priority,
+            None,
+            0,
+            payload,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_with_session(
+        &mut self,
+        class_index: usize,
+        worker_count: usize,
+        snapshot: QueueSnapshot,
+        arrival_offset_secs: f64,
+        priority_jump: f64,
+        strict_priority: u32,
+        session_id: Option<String>,
+        session_service_tokens: usize,
+        payload: T,
+    ) -> Result<(), (PolicyQueueEnqueueError, T)> {
+        if let Some(rejection) = queue_rejection(&self.classes[class_index], worker_count) {
+            return Err((rejection.into(), payload));
         }
 
+        let session_id =
+            if self.classes[class_index].config.queue_policy == RouterQueuePolicy::SessionLas {
+                let Some(session_id) = session_id else {
+                    return Err((
+                        PolicyQueueEnqueueError::MissingSessionId {
+                            policy_class: self.classes[class_index].config.name.clone(),
+                        },
+                        payload,
+                    ));
+                };
+                if !self.session_las.reserve(&session_id, arrival_offset_secs) {
+                    return Err((
+                        PolicyQueueEnqueueError::DuplicateSession {
+                            policy_class: self.classes[class_index].config.name.clone(),
+                            session_id,
+                        },
+                        payload,
+                    ));
+                }
+                Some(session_id)
+            } else {
+                None
+            };
+
+        let class = &mut self.classes[class_index];
         let policy_score = match class.config.queue_policy {
             RouterQueuePolicy::Fcfs => priority_jump.max(0.0) - arrival_offset_secs.max(0.0),
             RouterQueuePolicy::Wspt => {
                 (1.0 + priority_jump.max(0.0)) / snapshot.scheduling_cost_tokens as f64
             }
             RouterQueuePolicy::Lcfs => priority_jump.max(0.0) + arrival_offset_secs.max(0.0),
+            RouterQueuePolicy::SessionLas => 0.0,
         };
         let entry = PolicyQueueEntry {
             class_index,
@@ -243,6 +374,9 @@ impl<T> PolicyQueue<T> {
                 policy_score: OrderedFloat(policy_score),
             },
             enqueue_seq: self.next_enqueue_seq,
+            arrival_offset_secs,
+            session_id,
+            session_service_tokens,
             snapshot,
             payload,
         };
@@ -253,14 +387,39 @@ impl<T> PolicyQueue<T> {
         Ok(())
     }
 
+    pub fn record_session_dispatch(
+        &mut self,
+        class_index: usize,
+        session_id: Option<&str>,
+        session_service_tokens: usize,
+        now_offset_secs: f64,
+    ) -> Result<(), PolicyQueueEnqueueError> {
+        let class = &self.classes[class_index];
+        if class.config.queue_policy != RouterQueuePolicy::SessionLas {
+            return Ok(());
+        }
+        let Some(session_id) = session_id else {
+            return Err(PolicyQueueEnqueueError::MissingSessionId {
+                policy_class: class.config.name.clone(),
+            });
+        };
+        self.session_las
+            .dispatch(session_id, session_service_tokens, now_offset_secs);
+        Ok(())
+    }
+
     /// Runs one DRR ring pass over dispatchable class heads. If no head has
     /// enough credit, bulk-adds the minimum complete rounds needed for progress.
     pub fn pop_next(
         &mut self,
+        now_offset_secs: f64,
         mut is_dispatchable: impl FnMut(usize, &PolicyClassConfig, &T) -> bool,
     ) -> Option<PolicyQueueEntry<T>> {
         if self.pending_count == 0 {
             return None;
+        }
+        for class in &mut self.classes {
+            class.refresh_session_las(&self.session_las, now_offset_secs);
         }
 
         let class_count = self.classes.len();
@@ -284,12 +443,12 @@ impl<T> PolicyQueue<T> {
             if front.snapshot.scheduling_cost_tokens <= class.deficit {
                 // Quantum is granted per ring round, not per request. Spend
                 // carried credit before granting this class another quantum.
-                return Some(self.pop_class(class_index));
+                return Some(self.pop_class(class_index, now_offset_secs));
             }
             class.deficit = class.deficit.saturating_add(class.config.quantum);
             if front.snapshot.scheduling_cost_tokens <= class.deficit {
                 // The normal single-round visit made this head affordable.
-                return Some(self.pop_class(class_index));
+                return Some(self.pop_class(class_index, now_offset_secs));
             }
         }
 
@@ -333,7 +492,7 @@ impl<T> PolicyQueue<T> {
                     .peek()
                     .is_some_and(|entry| entry.snapshot.scheduling_cost_tokens <= class.deficit)
             {
-                return Some(self.pop_class(class_index));
+                return Some(self.pop_class(class_index, now_offset_secs));
             }
         }
 
@@ -346,9 +505,16 @@ impl<T> PolicyQueue<T> {
             .flat_map(|class| class.pending.into_iter())
     }
 
-    fn pop_class(&mut self, class_index: usize) -> PolicyQueueEntry<T> {
-        let class = &mut self.classes[class_index];
+    fn pop_class(&mut self, class_index: usize, now_offset_secs: f64) -> PolicyQueueEntry<T> {
+        let (classes, session_las) = (&mut self.classes, &mut self.session_las);
+        let class = &mut classes[class_index];
         let entry = class.pending.pop().expect("policy class front vanished");
+        if class.config.queue_policy == RouterQueuePolicy::SessionLas
+            && let Some(session_id) = entry.session_id.as_deref()
+        {
+            session_las.dispatch(session_id, entry.session_service_tokens, now_offset_secs);
+        }
+        class.refresh_session_las(session_las, now_offset_secs);
         class.deficit = class
             .deficit
             .saturating_sub(entry.snapshot.scheduling_cost_tokens);
@@ -430,6 +596,30 @@ mod tests {
             .resolve_profile(None, None, RouterQueuePolicy::Fcfs)
     }
 
+    fn queue_rejection(error: PolicyQueueEnqueueError) -> QueueRejection {
+        match error {
+            PolicyQueueEnqueueError::QueueRejected(rejection) => rejection,
+            error => panic!("expected queue rejection, got {error}"),
+        }
+    }
+
+    fn session_las_profile() -> PolicyProfile {
+        profile(
+            r#"
+default_policy_family: session
+uncached_isl_buckets:
+  - min_tokens: 0
+    bucket: all
+policy_classes:
+  - name: session
+    policy_family: session
+    cache_bucket: all
+    queue_policy: session_las
+    quantum: 1
+"#,
+        )
+    }
+
     #[test]
     fn per_worker_caps_scale_and_remain_pre_add() {
         let mut queue = PolicyQueue::new(profile(
@@ -457,6 +647,7 @@ policy_classes:
         let (rejection, payload) = queue
             .enqueue(0, 2, QueueSnapshot::new(1, 0), 2.0, 0.0, 0, "rejected")
             .unwrap_err();
+        let rejection = queue_rejection(rejection);
         assert_eq!(payload, "rejected");
         assert_eq!(rejection.limit_kind, QueueLimitKind::Requests);
         assert_eq!(rejection.current, 2);
@@ -494,7 +685,7 @@ policy_classes:
         assert_eq!(queue.class_stats(0).raw_isl_tokens, 8);
         assert_eq!(queue.class_stats(0).cached_tokens, 4);
         assert_eq!(
-            queue.pop_next(|_, _, _| true).unwrap().into_payload(),
+            queue.pop_next(0.0, |_, _, _| true).unwrap().into_payload(),
             "keep"
         );
     }
@@ -536,6 +727,7 @@ policy_classes:
         let (raw_rejection, _) = queue
             .enqueue(0, 1, QueueSnapshot::new(1, 0), 1.0, 0.0, 0, "raw-rejected")
             .unwrap_err();
+        let raw_rejection = queue_rejection(raw_rejection);
         assert_eq!(raw_rejection.limit_kind, QueueLimitKind::RawIslTokens);
         assert_eq!(raw_rejection.current, 11);
         assert_eq!(raw_rejection.limit, 10);
@@ -563,6 +755,7 @@ policy_classes:
                 "raw-at-grown-cap",
             )
             .unwrap_err();
+        let grown_rejection = queue_rejection(grown_rejection);
         assert_eq!(grown_rejection.current, 21);
         assert_eq!(grown_rejection.limit, 20);
 
@@ -580,6 +773,7 @@ policy_classes:
                 "cached-rejected",
             )
             .unwrap_err();
+        let cached_rejection = queue_rejection(cached_rejection);
         assert_eq!(cached_rejection.limit_kind, QueueLimitKind::CachedTokens);
         assert_eq!(cached_rejection.current, 6);
         assert_eq!(cached_rejection.limit, 5);
@@ -587,12 +781,14 @@ policy_classes:
         let (zero_rejection, _) = queue
             .enqueue(2, 4, QueueSnapshot::new(1, 0), 0.0, 0.0, 0, "zero")
             .unwrap_err();
+        let zero_rejection = queue_rejection(zero_rejection);
         assert_eq!(zero_rejection.limit_kind, QueueLimitKind::Requests);
         assert_eq!(zero_rejection.limit, 0);
 
         let (no_workers_rejection, _) = queue
             .enqueue(3, 0, QueueSnapshot::new(1, 0), 0.0, 0.0, 0, "no-workers")
             .unwrap_err();
+        let no_workers_rejection = queue_rejection(no_workers_rejection);
         assert_eq!(no_workers_rejection.current, 0);
         assert_eq!(no_workers_rejection.limit, 0);
     }
@@ -653,10 +849,212 @@ policy_classes:
             .enqueue(1, 1, QueueSnapshot::new(1, 0), 1.0, 0.0, 0, "wspt-short")
             .unwrap();
 
-        let first = queue.pop_next(|_, _, _| true).unwrap();
-        let second = queue.pop_next(|_, _, _| true).unwrap();
+        let first = queue.pop_next(0.0, |_, _, _| true).unwrap();
+        let second = queue.pop_next(0.0, |_, _, _| true).unwrap();
         assert_eq!(first.into_payload(), "fcfs-long");
         assert_eq!(second.into_payload(), "wspt-short");
+    }
+
+    #[test]
+    fn session_las_prefers_less_attained_service_within_strict_priority() {
+        let mut queue = PolicyQueue::new(session_las_profile());
+        queue
+            .record_session_dispatch(0, Some("heavy"), 100, 0.0)
+            .unwrap();
+        queue
+            .record_session_dispatch(0, Some("high"), 1_000, 0.0)
+            .unwrap();
+        for (session_id, strict_priority, payload) in [
+            ("heavy", 0, "heavy"),
+            ("light", 0, "light"),
+            ("high", 1, "high"),
+        ] {
+            queue
+                .enqueue_with_session(
+                    0,
+                    1,
+                    QueueSnapshot::new(1, 0),
+                    0.0,
+                    0.0,
+                    strict_priority,
+                    Some(session_id.to_string()),
+                    1,
+                    payload,
+                )
+                .unwrap();
+        }
+
+        assert_eq!(
+            queue.pop_next(1.0, |_, _, _| true).unwrap().into_payload(),
+            "high"
+        );
+        let remaining = (0..2)
+            .map(|_| queue.pop_next(1.0, |_, _, _| true).unwrap().into_payload())
+            .collect::<Vec<_>>();
+        assert_eq!(remaining, ["light", "heavy"]);
+    }
+
+    #[test]
+    fn session_las_attained_service_crosses_physical_classes() {
+        let mut queue = PolicyQueue::new(profile(
+            r#"
+default_policy_family: first
+uncached_isl_buckets:
+  - min_tokens: 0
+    bucket: all
+policy_classes:
+  - name: first
+    policy_family: first
+    cache_bucket: all
+    queue_policy: session_las
+    quantum: 1
+  - name: second
+    policy_family: second
+    cache_bucket: all
+    queue_policy: session_las
+    quantum: 1
+"#,
+        ));
+        queue
+            .record_session_dispatch(0, Some("heavy"), 100, 0.0)
+            .unwrap();
+        for (session_id, payload) in [("heavy", "heavy"), ("fresh", "fresh")] {
+            queue
+                .enqueue_with_session(
+                    1,
+                    1,
+                    QueueSnapshot::new(1, 0),
+                    0.0,
+                    0.0,
+                    0,
+                    Some(session_id.to_string()),
+                    1,
+                    payload,
+                )
+                .unwrap();
+        }
+
+        assert_eq!(
+            queue.pop_next(1.0, |_, _, _| true).unwrap().into_payload(),
+            "fresh"
+        );
+    }
+
+    #[test]
+    fn session_las_requires_one_pending_request_per_named_session() {
+        let mut queue = PolicyQueue::new(session_las_profile());
+        let (missing, payload) = queue
+            .enqueue(0, 1, QueueSnapshot::new(1, 0), 0.0, 0.0, 0, "missing")
+            .unwrap_err();
+        assert_eq!(
+            missing,
+            PolicyQueueEnqueueError::MissingSessionId {
+                policy_class: "session".to_string()
+            }
+        );
+        assert_eq!(payload, "missing");
+
+        queue
+            .enqueue_with_session(
+                0,
+                1,
+                QueueSnapshot::new(1, 0),
+                1.0,
+                0.0,
+                0,
+                Some("a".to_string()),
+                1,
+                "a1",
+            )
+            .unwrap();
+        let (duplicate, payload) = queue
+            .enqueue_with_session(
+                0,
+                1,
+                QueueSnapshot::new(1, 0),
+                2.0,
+                0.0,
+                0,
+                Some("a".to_string()),
+                1,
+                "a2",
+            )
+            .unwrap_err();
+        assert_eq!(
+            duplicate,
+            PolicyQueueEnqueueError::DuplicateSession {
+                policy_class: "session".to_string(),
+                session_id: "a".to_string(),
+            }
+        );
+        assert_eq!(payload, "a2");
+
+        queue
+            .enqueue_with_session(
+                0,
+                1,
+                QueueSnapshot::new(1, 0),
+                3.0,
+                0.0,
+                0,
+                Some("b".to_string()),
+                1,
+                "b1",
+            )
+            .unwrap();
+        queue.retain(|payload| *payload == "b1");
+        assert_eq!(
+            queue.pop_next(3.0, |_, _, _| true).unwrap().into_payload(),
+            "b1"
+        );
+    }
+
+    #[test]
+    fn session_las_composes_with_policy_class_drr() {
+        let mut queue = PolicyQueue::new(profile(
+            r#"
+default_policy_family: session
+uncached_isl_buckets:
+  - min_tokens: 0
+    bucket: all
+policy_classes:
+  - name: session
+    policy_family: session
+    cache_bucket: all
+    queue_policy: session_las
+    quantum: 1
+  - name: request
+    policy_family: request
+    cache_bucket: all
+    queue_policy: fcfs
+    quantum: 1
+"#,
+        ));
+        for (session_id, payload) in [("a", "session-a"), ("b", "session-b")] {
+            queue
+                .enqueue_with_session(
+                    0,
+                    1,
+                    QueueSnapshot::new(1, 0),
+                    0.0,
+                    0.0,
+                    0,
+                    Some(session_id.to_string()),
+                    1,
+                    payload,
+                )
+                .unwrap();
+        }
+        for payload in ["request-a", "request-b"] {
+            queue
+                .enqueue(1, 1, QueueSnapshot::new(1, 0), 0.0, 0.0, 0, payload)
+                .unwrap();
+        }
+
+        let actual = (0..4)
+            .map(|_| queue.pop_next(0.0, |_, _, _| true).unwrap().into_payload())
+            .collect::<Vec<_>>();
+        assert_eq!(actual, ["session-a", "request-a", "session-b", "request-b"]);
     }
 
     #[test]
@@ -689,12 +1087,12 @@ policy_classes:
 
         let mut first_six = Vec::new();
         for _ in 0..6 {
-            first_six.push(queue.pop_next(|_, _, _| true).unwrap().into_payload());
+            first_six.push(queue.pop_next(0.0, |_, _, _| true).unwrap().into_payload());
         }
         assert!(first_six.iter().filter(|value| **value == "fast").count() >= 3);
 
         let blocked_deficit = queue.classes[1].deficit;
-        let slow = queue.pop_next(|class, _, _| class == 0).unwrap();
+        let slow = queue.pop_next(0.0, |class, _, _| class == 0).unwrap();
         assert_eq!(slow.into_payload(), "slow");
         assert_eq!(queue.classes[1].deficit, blocked_deficit);
     }
@@ -738,7 +1136,7 @@ policy_classes:
         }
 
         let dispatches = (0..80)
-            .map(|_| queue.pop_next(|_, _, _| true).unwrap().into_payload())
+            .map(|_| queue.pop_next(0.0, |_, _, _| true).unwrap().into_payload())
             .collect::<Vec<_>>();
         for round in dispatches.chunks_exact(4) {
             assert_eq!(round, ["one", "three", "three", "three"]);
@@ -772,7 +1170,7 @@ policy_classes:
             .unwrap();
 
         for _ in 0..10_000 {
-            assert!(queue.pop_next(|_, _, _| false).is_none());
+            assert!(queue.pop_next(0.0, |_, _, _| false).is_none());
         }
         assert_eq!(queue.classes[0].deficit, 0);
         assert_eq!(queue.classes[1].deficit, 0);
@@ -805,7 +1203,7 @@ policy_classes:
             .unwrap();
 
         let popped = queue
-            .pop_next(|class, _, _| class == 0)
+            .pop_next(0.0, |class, _, _| class == 0)
             .expect("oversized request should make bounded progress");
         assert_eq!(popped.into_payload(), "large");
         assert_eq!(queue.pending_count(), 1);

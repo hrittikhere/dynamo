@@ -14,7 +14,8 @@ use dynamo_kv_router::protocols::{
 };
 use dynamo_kv_router::queue::DEFAULT_MAX_BATCHED_TOKENS;
 use dynamo_kv_router::scheduling::{
-    OverlapSignals, PolicyClassConfig, PolicyProfile, PolicyQueue, QueueSnapshot, ScheduleMode,
+    OverlapSignals, PolicyClassConfig, PolicyProfile, PolicyQueue, PolicyQueueEnqueueError,
+    QueueSnapshot, ScheduleMode,
 };
 use dynamo_kv_router::sequences::topology::WorkerDpRange;
 use dynamo_kv_router::{
@@ -274,28 +275,43 @@ impl OfflineReplayRouter {
         let class = self.profile.class(class_index);
         let should_queue = class.queueing_enabled()
             && (self.pending.has_backlog(class_index) || self.all_workers_busy(class, decay_now));
+        let session_service_tokens = Self::session_service_tokens(&pending);
 
         if should_queue {
             let snapshot = snapshot.unwrap_or_else(|| self.snapshot_for(&pending));
             let priority_jump = pending.priority_jump;
             let strict_priority = pending.strict_priority;
+            let session_id = pending.session_id.clone();
             self.pending
-                .enqueue(
+                .enqueue_with_session(
                     class_index,
                     self.workers_with_configs.len(),
                     snapshot,
                     now_ms.max(0.0) / 1000.0,
                     priority_jump,
                     strict_priority,
+                    session_id,
+                    session_service_tokens,
                     pending,
                 )
-                .map_err(|(rejection, _)| anyhow::Error::new(rejection))?;
+                .map_err(|(error, _)| match error {
+                    PolicyQueueEnqueueError::QueueRejected(rejection) => {
+                        anyhow::Error::new(rejection)
+                    }
+                    error => anyhow::Error::new(error),
+                })?;
             return Ok(RouterEffects::default());
         }
 
         let uuid = request
             .uuid
             .expect("offline replay requests must have UUIDs before router submission");
+        self.pending.record_session_dispatch(
+            class_index,
+            pending.session_id.as_deref(),
+            session_service_tokens,
+            now_ms.max(0.0) / 1000.0,
+        )?;
         let outcome = self.admit_request(pending, decay_now)?;
         Ok(RouterEffects {
             admissions: vec![WorkerAdmission {
@@ -473,6 +489,12 @@ impl OfflineReplayRouter {
         self.decay_time_epoch + Duration::from_secs_f64(now_ms.max(0.0) / 1000.0)
     }
 
+    fn session_service_tokens(request: &PendingRequest) -> usize {
+        request.isl_tokens.saturating_add(
+            (request.expected_output_tokens.unwrap_or_default() as usize).saturating_mul(2),
+        )
+    }
+
     fn build_pending_request(
         &self,
         request: &DirectRequest,
@@ -589,7 +611,10 @@ impl OfflineReplayRouter {
         loop {
             let active_tokens = self.slots.active_tokens(decay_now);
             let workers = &self.workers_with_configs;
-            let Some(popped) = self.pending.pop_next(|_, class, _| {
+            let now_offset_secs = decay_now
+                .duration_since(self.decay_time_epoch)
+                .as_secs_f64();
+            let Some(popped) = self.pending.pop_next(now_offset_secs, |_, class, _| {
                 !Self::all_workers_busy_with(&active_tokens, workers, class)
             }) else {
                 break;
@@ -880,6 +905,52 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![Uuid::from_u128(2)]
         );
+    }
+
+    #[test]
+    fn session_las_accounts_for_immediate_dispatches() {
+        let mut router = OfflineReplayRouter::new(
+            &queueing_args(),
+            Some(queueing_router_config_with_policy(
+                RouterQueuePolicy::SessionLas,
+            )),
+            None,
+            1,
+        )
+        .unwrap();
+
+        let first = router
+            .on_request_arrival_for_session(&request(1, 1), None, Some("a".to_string()), 0.0)
+            .unwrap();
+        assert_eq!(first.admissions.len(), 1);
+        router
+            .on_request_arrival_for_session(&request(4, 4), None, Some("blocker".to_string()), 1.0)
+            .unwrap();
+        let blocker = router
+            .on_request_completed(Uuid::from_u128(1), 2.0)
+            .unwrap();
+        assert_eq!(blocker.admissions[0].uuid, Uuid::from_u128(4));
+
+        for (uuid, session_id) in [(2, "a"), (3, "b")] {
+            let queued = router
+                .on_request_arrival_for_session(
+                    &request(uuid, uuid as u32),
+                    None,
+                    Some(session_id.to_string()),
+                    uuid as f64 + 1.0,
+                )
+                .unwrap();
+            assert!(queued.admissions.is_empty());
+        }
+
+        let second = router
+            .on_request_completed(Uuid::from_u128(4), 5.0)
+            .unwrap();
+        assert_eq!(second.admissions[0].uuid, Uuid::from_u128(3));
+        let third = router
+            .on_request_completed(Uuid::from_u128(3), 6.0)
+            .unwrap();
+        assert_eq!(third.admissions[0].uuid, Uuid::from_u128(2));
     }
 
     #[test]

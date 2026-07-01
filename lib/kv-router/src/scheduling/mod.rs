@@ -27,7 +27,8 @@ pub use policy_config::{
     PolicyClassConfig, PolicyProfile, RouterPolicyConfig, RouterPolicyConfigError,
 };
 pub use policy_queue::{
-    PolicyQueue, PolicyQueueEntry, QueueLimitKind, QueueRejection, QueueSnapshot,
+    PolicyQueue, PolicyQueueEnqueueError, PolicyQueueEntry, QueueLimitKind, QueueRejection,
+    QueueSnapshot,
 };
 pub use prefill_load::{
     InvalidEffectivePrefillTokens, PrefillLoadEstimator, effective_prefill_tokens,

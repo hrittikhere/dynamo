@@ -16,7 +16,7 @@ use super::overlap_refresh::{
     NoopOverlapScoresRefresh, OverlapScoresRefresh, read_overlap_refresh_after, refresh_overlap,
 };
 use super::policy_config::{PolicyClassConfig, PolicyProfile};
-use super::policy_queue::{PolicyQueue, QueueSnapshot};
+use super::policy_queue::{PolicyQueue, PolicyQueueEnqueueError, QueueSnapshot};
 use super::prefill_load::{PrefillLoadEstimator, effective_prefill_tokens};
 use super::selector::{DefaultWorkerSelector, WorkerSelector};
 use super::types::{
@@ -506,6 +506,18 @@ impl<
             (class_index, Some(snapshot), should_queue)
         };
         if !should_queue {
+            let now_offset_secs = self.start_time.elapsed().as_secs_f64();
+            let session_service_tokens = Self::session_service_tokens(&request);
+            if let Err(error) = self.pending.record_session_dispatch(
+                class_index,
+                request.session_id.as_deref(),
+                session_service_tokens,
+                now_offset_secs,
+            ) {
+                let mut request = request;
+                request.respond(Err(KvSchedulerError::BookingFailed(error.to_string())));
+                return;
+            }
             self.admit_one(request, decay_now);
             return;
         }
@@ -516,23 +528,33 @@ impl<
         let arrival_offset = self.start_time.elapsed().as_secs_f64();
         let priority_jump = request.priority_jump;
         let strict_priority = request.strict_priority;
+        let session_id = request.session_id.clone();
+        let session_service_tokens = Self::session_service_tokens(&request);
         let queued = QueuedRequest {
             request,
             enqueue_at: decay_now,
             block_hashes,
         };
         let worker_count = self.workers_with_configs.borrow().len();
-        if let Err((rejection, queued)) = self.pending.enqueue(
+        if let Err((error, queued)) = self.pending.enqueue_with_session(
             class_index,
             worker_count,
             snapshot,
             arrival_offset,
             priority_jump,
             strict_priority,
+            session_id,
+            session_service_tokens,
             queued,
         ) {
             let mut request = queued.request;
-            request.respond(Err(KvSchedulerError::QueueRejected(rejection)));
+            let error = match error {
+                PolicyQueueEnqueueError::QueueRejected(rejection) => {
+                    KvSchedulerError::QueueRejected(rejection)
+                }
+                error => KvSchedulerError::BookingFailed(error.to_string()),
+            };
+            request.respond(Err(error));
             return;
         }
         self.pending_count.fetch_add(1, AtomicOrdering::Relaxed);
@@ -557,6 +579,15 @@ impl<
         Self::snapshot_for_with(request, &workers)
     }
 
+    fn session_service_tokens(request: &SchedulingRequest) -> usize {
+        if !request.mode.is_tracked() {
+            return 0;
+        }
+        request.isl_tokens.saturating_add(
+            (request.expected_output_tokens.unwrap_or_default() as usize).saturating_mul(2),
+        )
+    }
+
     fn snapshot_for_with(
         request: &SchedulingRequest,
         workers: &HashMap<WorkerId, C>,
@@ -579,17 +610,20 @@ impl<
             let active_tokens = self.slots.active_tokens(decay_now);
             let popped = {
                 let configs = self.workers_with_configs.borrow();
-                self.pending.pop_next(|_, class, queued| {
-                    // TODO: This preserves head-of-line blocking within each policy
-                    // class. A blocked constrained head can stall later entries in
-                    // that class until a bounded non-HOL strategy is introduced.
-                    !Self::all_workers_prefill_busy_with(
-                        &active_tokens,
-                        &configs,
-                        class,
-                        queued.request.eligibility(),
-                    )
-                })
+                self.pending.pop_next(
+                    self.start_time.elapsed().as_secs_f64(),
+                    |_, class, queued| {
+                        // TODO: This preserves head-of-line blocking within each policy
+                        // class. A blocked constrained head can stall later entries in
+                        // that class until a bounded non-HOL strategy is introduced.
+                        !Self::all_workers_prefill_busy_with(
+                            &active_tokens,
+                            &configs,
+                            class,
+                            queued.request.eligibility(),
+                        )
+                    },
+                )
             };
             let Some(mut popped) = popped else {
                 break;
