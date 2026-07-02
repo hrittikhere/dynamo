@@ -7,12 +7,21 @@ use dynamo_runtime::protocols::annotated::Annotated;
 
 pub const ANNOTATION_LLM_METRICS: &str = "llm_metrics";
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize, PartialEq)]
 pub struct LLMMetricAnnotation {
     pub input_tokens: usize,
     pub output_tokens: usize,
     pub chunk_tokens: usize,
     pub cached_tokens: Option<usize>,
+    /// Number of `image_url` content parts in the request (0 for text-only).
+    #[serde(default)]
+    pub image_count: usize,
+    /// Number of `video_url` content parts in the request (0 for text-only).
+    #[serde(default)]
+    pub video_count: usize,
+    /// Number of `audio_url` content parts in the request (0 for text-only).
+    #[serde(default)]
+    pub audio_count: usize,
     /// Prefill worker ID (for TTFT attribution in disaggregated mode)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefill_worker_id: Option<u64>,

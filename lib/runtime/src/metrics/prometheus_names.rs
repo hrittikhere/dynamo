@@ -232,6 +232,16 @@ pub mod frontend_service {
     /// pooling-model latencies (sub-second) without sacrificing resolution.
     pub const EMBEDDING_LATENCY_SECONDS: &str = "embedding_latency_seconds";
 
+    /// Number of `image_url` content parts per request (histogram). The histogram's
+    /// auto-emitted `_sum` is the cumulative image volume, so no separate counter is needed.
+    pub const IMAGE_COUNT: &str = "image_count";
+
+    /// Number of `video_url` content parts per request (histogram)
+    pub const VIDEO_COUNT: &str = "video_count";
+
+    /// Number of `audio_url` content parts per request (histogram)
+    pub const AUDIO_COUNT: &str = "audio_count";
+
     /// Model configuration metrics
     ///
     /// Runtime config metrics (from ModelRuntimeConfig):

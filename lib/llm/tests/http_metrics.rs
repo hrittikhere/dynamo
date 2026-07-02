@@ -72,6 +72,7 @@ impl
                     tokenize_latency: None,
                     detokenize_total_latency: None,
                     detokenize_count: None,
+                    ..Default::default()
                 };
                 if let Ok(ann) = metrics.to_annotation::<NvCreateChatCompletionStreamResponse>() {
                     annotated.event = ann.event;

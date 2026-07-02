@@ -216,5 +216,8 @@ def test_stream_emits_llm_metrics_annotation(module_stubs):
         "input_tokens": 10,
         "output_tokens": 3,
         "chunk_tokens": 3,
+        "image_count": 0,
+        "video_count": 0,
+        "audio_count": 0,
         "cached_tokens": 4,
     }
